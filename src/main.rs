@@ -328,9 +328,10 @@ const MANIFEST_SCHEMA_HEADER: &str =
   "# yaml-language-server: $schema=https://p.trss.me/schema/philia-manifest.schema.json\n";
 
 fn ensure_manifest_header(manifest_path: &Path) -> Result<()> {
-  let content = std::fs::read_to_string(manifest_path)
+  let raw = std::fs::read_to_string(manifest_path)
     .map_err(|e| PhiliaError::msg(format!("failed to read {}: {e}", manifest_path.display())))?;
-  if !content.starts_with(MANIFEST_SCHEMA_HEADER) {
+  let content = raw.replace("\r\n", "\n");
+  if !content.starts_with(MANIFEST_SCHEMA_HEADER) || raw != content {
     let body = content
       .strip_prefix("# yaml-language-server:")
       .and_then(|s| s.split_once('\n').map(|(_, rest)| rest))
@@ -344,7 +345,8 @@ fn ensure_manifest_header(manifest_path: &Path) -> Result<()> {
 
 fn check_manifest_in_sync(manifest_path: &Path, schema: &serde_json::Value) -> Result<()> {
   let original = std::fs::read_to_string(manifest_path)
-    .map_err(|e| PhiliaError::msg(format!("failed to read {}: {e}", manifest_path.display())))?;
+    .map_err(|e| PhiliaError::msg(format!("failed to read {}: {e}", manifest_path.display())))?
+    .replace("\r\n", "\n");
   if !original.starts_with(MANIFEST_SCHEMA_HEADER) {
     return Err(PhiliaError::msg(format!(
       "{} is missing the yaml-language-server schema header on line 1",
@@ -352,15 +354,17 @@ fn check_manifest_in_sync(manifest_path: &Path, schema: &serde_json::Value) -> R
     )));
   }
   let tmp_path = std::env::temp_dir().join(format!(
-    "philia-gscore-manifest-check-{}.yml",
-    std::process::id()
+    "philia-gscore-manifest-check-{}-{}.yml",
+    std::process::id(),
+    philia_util::new_ulid()
   ));
   std::fs::write(&tmp_path, &original)
     .map_err(|e| PhiliaError::msg(format!("failed to write temp manifest: {e}")))?;
   sync_schema_into_philia_yml(&tmp_path, schema)?;
   ensure_manifest_header(&tmp_path)?;
   let expected = std::fs::read_to_string(&tmp_path)
-    .map_err(|e| PhiliaError::msg(format!("failed to read temp manifest: {e}")))?;
+    .map_err(|e| PhiliaError::msg(format!("failed to read temp manifest: {e}")))?
+    .replace("\r\n", "\n");
   let _ = std::fs::remove_file(&tmp_path);
 
   if original != expected {

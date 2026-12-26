@@ -513,10 +513,9 @@ async fn end_to_end_binary_ws_and_echo_receipt() {
   assert_eq!(api.deleted.lock().unwrap().as_slice(), &["msg-del"]);
 }
 
-#[tokio::test]
-async fn managed_supervisor_exit_51_restart_and_exit_0_stop() {
-  // Self-contained cross-platform child entry point (zero dependency on Python/python3 on Windows/macOS/Linux):
-  // GsCoreSupervisor spawns the compiled test binary with current_dir = gscore_dir and GSUID_CORE_SUPERVISED=1.
+#[test]
+fn mock_supervisor_child_helper() {
+  // Synchronous child entry point (avoids spinning up a multi-thread Tokio runtime before exit(51/0)).
   if std::env::var_os("GSUID_CORE_SUPERVISED").is_some()
     && std::path::Path::new("mock_supervisor_marker").is_file()
   {
@@ -529,7 +528,10 @@ async fn managed_supervisor_exit_51_restart_and_exit_0_stop() {
     std::fs::write(p, n.to_string()).unwrap();
     std::process::exit(if n == 1 { 51 } else { 0 });
   }
+}
 
+#[tokio::test]
+async fn managed_supervisor_exit_51_restart_and_exit_0_stop() {
   let tmp = std::env::temp_dir().join(format!(
     "gscore-sup-{}-{}",
     std::process::id(),
@@ -544,7 +546,7 @@ async fn managed_supervisor_exit_51_restart_and_exit_0_stop() {
   let cfg = GscoreConfig {
     mode: GscoreMode::Managed,
     python_cmd: Some(format!(
-      "\"{}\" --exact managed_supervisor_exit_51_restart_and_exit_0_stop --nocapture",
+      "\"{}\" --exact mock_supervisor_child_helper --nocapture --test-threads=1",
       exe.display()
     )),
     auto_install: false,
@@ -554,21 +556,22 @@ async fn managed_supervisor_exit_51_restart_and_exit_0_stop() {
   let sup = GsCoreSupervisor::new(cfg, tmp.clone());
   sup.start().await.unwrap();
 
-  // Wait for both exit 51 restart and exit 0 clean stop
-  let deadline = std::time::Instant::now() + Duration::from_secs(10);
-  loop {
+  // Wait for both exit 51 restart and exit 0 clean stop (poll supervisor snapshot rather than
+  // sleeping a fixed 250ms, since Windows multi-thread process exit + try_wait polling can take >250ms).
+  let deadline = std::time::Instant::now() + Duration::from_secs(20);
+  let snap = loop {
     let content = std::fs::read_to_string(&counter_file).unwrap_or_default();
-    if content.trim() == "2" {
-      break;
+    let current = sup.snapshot().await;
+    if content.trim() == "2" && !current.running && current.last_exit_code == Some(0) {
+      break current;
     }
     assert!(
       std::time::Instant::now() < deadline,
-      "timed out waiting for mock exit 51 -> 0 cycle"
+      "timed out waiting for mock exit 51 -> 0 cycle (count={:?}, snap={current:?})",
+      content.trim()
     );
     tokio::time::sleep(Duration::from_millis(100)).await;
-  }
-  tokio::time::sleep(Duration::from_millis(250)).await;
-  let snap = sup.snapshot().await;
+  };
   assert!(!snap.running);
   assert_eq!(snap.last_exit_code, Some(0));
   sup.stop().await;
@@ -578,20 +581,25 @@ async fn managed_supervisor_exit_51_restart_and_exit_0_stop() {
 
 #[tokio::test]
 async fn health_check_succeeds_against_mock_http() {
-  use tokio::io::AsyncWriteExt;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let port = listener.local_addr().unwrap().port();
   let task = tokio::spawn(async move {
     let (mut sock, _) = listener.accept().await.unwrap();
+    // Drain the incoming HTTP GET request before closing; otherwise Windows Winsock sends
+    // an abortive TCP RST (WSAECONNRESET 10054) when unread bytes remain in SO_RCVBUF.
+    let mut req_buf = [0u8; 512];
+    let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut req_buf)).await;
     let _ = sock
       .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
       .await;
+    let _ = sock.shutdown().await;
   });
   let cfg = GscoreConfig {
     port,
     ..Default::default()
   };
-  wait_for_health(&cfg, Duration::from_secs(3)).await.unwrap();
+  wait_for_health(&cfg, Duration::from_secs(5)).await.unwrap();
   task.await.unwrap();
 }
 
