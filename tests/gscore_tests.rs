@@ -21,7 +21,7 @@ use philia_rs_app_gscore::protocol::{
 };
 use philia_rs_app_gscore::supervisor::{
   GsCoreSupervisor, preseed_gscore_config, resolve_gscore_repo_url, resolve_plugin_repo_url,
-  resolve_pypi_index_url, validate_plugin_name, wait_for_health,
+  resolve_pypi_index_url, split_command_line, validate_plugin_name, wait_for_health,
 };
 use philia_rs_app_gscore::{AppProjectConfig, GsCoreBridge, GscoreConfig, GscoreMode, RenderMode};
 use philia_util::Result;
@@ -220,11 +220,24 @@ fn repo_and_pypi_resolvers_strict() {
     resolve_pypi_index_url("tuna"),
     "https://pypi.tuna.tsinghua.edu.cn/simple/"
   );
+
+  assert_eq!(
+    split_command_line(r#""C:\Users\runner admin\Temp\gscore_tests.exe" --exact test_fn"#),
+    vec![
+      r"C:\Users\runner admin\Temp\gscore_tests.exe".to_string(),
+      "--exact".to_string(),
+      "test_fn".to_string(),
+    ]
+  );
 }
 
 #[test]
 fn atomic_preseed_preserves_existing_keys_and_string_port() {
-  let tmp = std::env::temp_dir().join(format!("gscore-preseed-{}", std::process::id()));
+  let tmp = std::env::temp_dir().join(format!(
+    "gscore-preseed-{}-{}",
+    std::process::id(),
+    philia_util::new_ulid()
+  ));
   let data_dir = tmp.join("data");
   std::fs::create_dir_all(&data_dir).unwrap();
   std::fs::write(
@@ -502,30 +515,38 @@ async fn end_to_end_binary_ws_and_echo_receipt() {
 
 #[tokio::test]
 async fn managed_supervisor_exit_51_restart_and_exit_0_stop() {
-  let tmp = std::env::temp_dir().join(format!("gscore-sup-{}", std::process::id()));
-  std::fs::create_dir_all(&tmp).unwrap();
-  let counter_file = tmp.join("count.txt");
-  let script = tmp.join("mock_gscore.py");
-  std::fs::write(
-    &script,
-    format!(
-      r#"import os, sys, pathlib
-p = pathlib.Path(r"{}")
-n = int(p.read_text()) if p.exists() else 0
-n += 1
-p.write_text(str(n))
-if n == 1:
-    sys.exit(51)
-sys.exit(0)
-"#,
-      counter_file.display()
-    ),
-  )
-  .unwrap();
+  // Self-contained cross-platform child entry point (zero dependency on Python/python3 on Windows/macOS/Linux):
+  // GsCoreSupervisor spawns the compiled test binary with current_dir = gscore_dir and GSUID_CORE_SUPERVISED=1.
+  if std::env::var_os("GSUID_CORE_SUPERVISED").is_some()
+    && std::path::Path::new("mock_supervisor_marker").is_file()
+  {
+    let p = std::path::Path::new("count.txt");
+    let n: u32 = std::fs::read_to_string(p)
+      .ok()
+      .and_then(|s| s.trim().parse().ok())
+      .unwrap_or(0)
+      + 1;
+    std::fs::write(p, n.to_string()).unwrap();
+    std::process::exit(if n == 1 { 51 } else { 0 });
+  }
 
+  let tmp = std::env::temp_dir().join(format!(
+    "gscore-sup-{}-{}",
+    std::process::id(),
+    philia_util::new_ulid()
+  ));
+  std::fs::create_dir_all(&tmp).unwrap();
+  let marker_file = tmp.join("mock_supervisor_marker");
+  std::fs::write(&marker_file, b"1").unwrap();
+  let counter_file = tmp.join("count.txt");
+
+  let exe = std::env::current_exe().unwrap();
   let cfg = GscoreConfig {
     mode: GscoreMode::Managed,
-    python_cmd: Some(format!("python3 {}", script.display())),
+    python_cmd: Some(format!(
+      "\"{}\" --exact managed_supervisor_exit_51_restart_and_exit_0_stop --nocapture",
+      exe.display()
+    )),
     auto_install: false,
     ..Default::default()
   };
