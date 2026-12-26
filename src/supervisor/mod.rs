@@ -747,7 +747,7 @@ impl GsCoreSupervisor {
   }
 }
 
-fn split_command_line(input: &str) -> Vec<String> {
+pub fn split_command_line(input: &str) -> Vec<String> {
   let mut parts = Vec::new();
   let mut current = String::new();
   let mut quote: Option<char> = None;
