@@ -555,13 +555,10 @@ impl GsCoreSupervisor {
   fn build_spawn_command(&self) -> Command {
     let mut cmd = if let Some(ref custom) = self.cfg.python_cmd {
       let parts = split_command_line(custom);
-      let program = parts.first().cloned().unwrap_or_else(|| {
-        if cfg!(windows) {
-          "python".to_string()
-        } else {
-          "python3".to_string()
-        }
-      });
+      let program = parts
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "python3".to_string());
       let mut c = Command::new(program);
       if parts.len() > 1 {
         c.args(&parts[1..]);
